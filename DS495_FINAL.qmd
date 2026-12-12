@@ -1,0 +1,790 @@
+---
+title: "DS-495ALOHAHARVEST"
+format: html
+editor: visual
+---
+
+### Libraries/Packages
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(patchwork)
+library(ranger)
+library(here)
+library(janitor)
+library(slider)
+library(forecast)
+library(tseries)
+library(yardstick)
+library(dplyr)
+library(janitor)
+```
+
+### Load in the pickup data from Aloha Harvest
+
+```{r}
+pick <- read_csv(here("data", "08_26.csv"))
+```
+
+Rename and clean the data set to make it easier to work with when running analysis and visuals
+
+```{r}
+pick <- pick |>
+  rename(
+    raw_date       = `date_of_last_service_appointment`,
+    #parent_org     = `parent_org_name`,
+    #child_org      = `child_org_name`,
+    #account        = `account_name`,
+    route          = `service_resource_name`,
+    street         = `billing_street`,
+    city           = `billing_city`,
+    zip            = `billing_zip_postal_code`,
+    org_type       = `organization_type`,
+    org_subtype    = `organization_subtype`,
+    lbs_picked_up  = `actual_poundage_picked_up`,
+    pound_type     = `poundage_type`,
+    engagement     = `engagement_status`,
+    program_type   = `program_type`,
+    farmers_market = `farmers_market`
+  )
+```
+
+Parse dates and add week column to break up dates
+
+```{r}
+pick <- pick |>
+  mutate(
+    datetime = parse_date_time(
+      str_remove(raw_date, ","),
+      "mdY IMp",
+      tz = "Pacific/Honolulu"
+    ),
+    week = floor_date(as_date(datetime), "week")
+  ) |>
+  filter(
+    !is.na(datetime),
+    !is.na(lbs_picked_up),
+    is.na(route) | str_to_lower(str_trim(route)) != "route e",
+    lbs_picked_up > 0,
+    pound_type == "Rescued"
+  )
+```
+
+```{r}
+#DISPLAY THE COLUMN NAMES
+names(pick)
+```
+
+```{r}
+# Create one consistent weekly dataset
+weekly_pickups <- pick |>
+  mutate(
+    date = as_date(datetime),
+    week_start = floor_date(
+      date,
+      unit = "week",
+      week_start = 1
+    )
+  ) |>
+  group_by(week_start) |>
+  summarise(
+    total_lbs = sum(lbs_picked_up, na.rm = TRUE),
+    total_pickups = n(),
+    .groups = "drop"
+  ) |>
+  arrange(week_start)
+
+weekly_pickups <- weekly_pickups |>
+  filter(week_start >= as.Date("2022-01-01")) |>
+  filter(week_start <= as.Date("2026-09-21")) |>
+  arrange(week_start)
+
+glimpse(weekly_pickups)
+```
+
+```{r}
+# Check for duplicate weeks
+weekly_pickups |>
+  count(week_start) |>
+  filter(n > 1)
+
+# Identify gaps in weekly reporting
+weekly_pickups |>
+  complete(
+    week_start = seq(
+      min(week_start),
+      max(week_start),
+      by = "week"
+    )
+  ) |>
+  filter(is.na(total_lbs))
+```
+
+## Design Basic Visuals/Exploratory Data Analysis
+
+### Visual 1: Weekly pounds rescued over time
+
+```{r}
+ggplot(weekly_pickups, aes(
+  x = week_start,
+  y = total_lbs
+)) +
+  geom_line(color = "steelblue", linewidth = 0.7) +
+  geom_smooth(
+    method = "loess",
+    se = TRUE,
+    color = "maroon",
+    linewidth = 0.8
+  ) +
+  scale_y_continuous(labels = comma) +
+  scale_x_date(
+    date_breaks = "6 months",
+    date_labels = "%b %Y"
+  ) +
+  labs(
+    title = "Weekly Pounds of Food Rescued",
+    subtitle = "Aloha Harvest weekly pickup totals",
+    x = NULL,
+    y = "Pounds Rescued"
+  ) +
+  theme_minimal(base_size = 15) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      vjust = 1
+    )
+  )
+```
+
+## Visual 2: Distribution of weekly pounds rescued
+
+```{r}
+ggplot(weekly_pickups, aes(x = total_lbs)) +
+  geom_histogram(
+    bins = 35,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Weekly Pounds Rescued",
+    x = "Pounds Rescued",
+    y = "Number of Weeks"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+ggplot(weekly_pickups, aes(
+  x = total_pickups,
+  y = total_lbs
+)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_smooth(method = "lm", color = "darkorange") +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Pickup Frequency vs. Pounds Rescued",
+    subtitle = "Do more pickups result in greater food rescue volume?",
+    x = "Number of Pickups per Week",
+    y = "Total Pounds Rescued"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+weekly_pickups <- weekly_pickups |>
+  mutate(
+    avg_lbs_per_pickup = total_lbs / total_pickups
+  )
+
+ggplot(weekly_pickups, aes(
+  x = week_start,
+  y = avg_lbs_per_pickup
+)) +
+  geom_line(color = "steelblue", alpha = 0.6) +
+  geom_smooth(
+    method = "loess",
+    color = "darkorange",
+    linewidth = 1
+  ) +
+  scale_y_continuous(labels = comma) +
+  scale_x_date(
+    date_breaks = "6 months",
+    date_labels = "%b %Y"
+  ) +
+  labs(
+    title = "Average Pounds Rescued per Pickup Over Time",
+    x = NULL,
+    y = "Average Pounds per Pickup"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+yearly_pattern <- weekly_pickups |>
+  mutate(
+    year = isoyear(week_start),
+    week = isoweek(week_start)
+  ) |>
+  filter(year >= 2023, year <= 2025)
+
+ggplot(yearly_pattern, aes(x = week, y = total_lbs, color = factor(year))) +
+  
+  geom_line(linewidth = 0.8, alpha = 0.8) +
+  
+  geom_smooth(
+    method = "loess",
+    se = FALSE,
+    linewidth = 1.2
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "2023" = "steelblue",
+      "2024" = "darkblue",
+      "2025" = "maroon"
+    )
+  ) +
+  
+  scale_x_continuous(
+    breaks = seq(1, 52, by = 4),
+    limits = c(1, 52)
+  ) +
+  
+  scale_y_continuous(
+    labels = scales::label_comma()
+  ) +
+  
+  labs(
+    title = "Aloha Harvest: Weekly Rescue Patterns by Year",
+    subtitle = "Comparing weekly pounds rescued across 2022–2025",
+    x = "Week of Year",
+    y = "Pounds Rescued",
+    color = "Year"
+  ) +
+  
+  theme_minimal(base_size = 13) +
+  
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+```
+
+## **Visual 3: STL (Seasonal trend using LOESS) decomposition**
+
+this is basically trying to breakup and analyze the same data with finding any trends, seasons, and residuals - spikes or lows in the data
+
+```{r}
+# Transform to reduce the effect of extreme values
+y <- ts(
+  log1p(weekly_pickups$total_lbs),
+  frequency = 52
+)
+
+# STL decomposition
+stl_fit <- stl(
+  y,
+  s.window = "periodic",
+  robust = TRUE
+)
+
+autoplot(stl_fit) +
+  labs(
+    title = "STL Decomposition of Weekly Food Rescue",
+    x = "Time",
+    y = "Log Pounds Rescued"
+  ) +
+  theme_minimal()
+```
+
+## Investigate the high-poundage weeks
+
+```{r}
+Q1 <- quantile(weekly_pickups$total_lbs, 0.25)
+Q3 <- quantile(weekly_pickups$total_lbs, 0.75)
+
+IQR_value <- IQR(weekly_pickups$total_lbs)
+
+upper_limit <- Q3 + 1.5 * IQR_value
+
+outlier_weeks <- weekly_pickups |>
+  filter(total_lbs > upper_limit) |>
+  arrange(desc(total_lbs))
+
+outlier_weeks
+```
+
+# **ARIMA (1,0,1)**
+
+Run my ARIMA 101 model
+
+```{r}
+weekly_pickups <- weekly_pickups |>
+  arrange(week_start)
+
+weekly_pickups <- weekly_pickups |>
+  filter(week_start >= as.Date("2022-01-01"))
+
+# Train/test split
+split <- as.Date("2024-12-02")
+
+train <- weekly_pickups |>
+  filter(week_start < split)
+
+test <- weekly_pickups |>
+  filter(week_start >= split)
+```
+
+```{r}
+# Training horizon
+h_test <- nrow(test)
+
+# Log-transform training data
+train_ts <- ts(
+  log1p(train$total_lbs),
+  frequency = 52
+)
+```
+
+```{r}
+model_101 <- Arima(
+  train_ts,
+  order = c(1, 0, 1),
+  include.mean = TRUE
+)
+```
+
+```{r}
+forecast_101 <- forecast(
+  model_101,
+  h = h_test
+)
+```
+
+```{r}
+# Actual values in pounds
+actual <- test$total_lbs
+
+# Back-transform forecasts from log1p scale to actual pounds
+pred <- pmax(
+  expm1(as.numeric(forecast_101$mean)),
+  0
+)
+
+# Exclude zero actuals from MAPE
+nonzero <- actual != 0
+
+# Calculate test-set error scores
+metrics_101 <- tibble(
+  model = "ARIMA(1,0,1)",
+  
+  MAPE = mean(
+    abs((actual[nonzero] - pred[nonzero]) / actual[nonzero]) * 100,
+    na.rm = TRUE
+  ),
+  
+  RMSE = sqrt(
+    mean((actual - pred)^2, na.rm = TRUE)
+  ),
+  
+  MAE = mean(
+    abs(actual - pred),
+    na.rm = TRUE
+  )
+)
+
+metrics_101
+```
+
+```{r}
+# Forecast the next 14 weeks
+forecast_14 <- forecast(
+  forecast_101,
+  h = 14,
+  level = c(80, 95)
+)
+
+# Create future dates
+last_week <- max(train$week_start)
+
+future_dates <- seq(
+  from = last_week + 7,
+  by = "7 days",
+  length.out = 14
+)
+
+# Create forecast dataframe and back-transform to pounds
+forecast_df <- tibble(
+  week_start = future_dates,
+  forecast = pmax(expm1(as.numeric(forecast_14$mean)), 0),
+  lower_80 = pmax(expm1(as.numeric(forecast_14$lower[, "80%"])), 0),
+  upper_80 = pmax(expm1(as.numeric(forecast_14$upper[, "80%"])), 0),
+  lower_95 = pmax(expm1(as.numeric(forecast_14$lower[, "95%"])), 0),
+  upper_95 = pmax(expm1(as.numeric(forecast_14$upper[, "95%"])), 0)
+)
+
+forecast_df
+```
+
+```{r}
+ggplot() +
+  
+  # 95% prediction interval
+  geom_ribbon(
+    data = forecast_df,
+    aes(x = week_start, ymin = lower_95, ymax = upper_95),
+    fill = "gray70",
+    alpha = 0.5
+  ) +
+  
+  # 80% prediction interval
+  geom_ribbon(
+    data = forecast_df,
+    aes(x = week_start, ymin = lower_80, ymax = upper_80),
+    fill = "steelblue",
+    alpha = 0.5
+  ) +
+  
+  # Actual weekly pounds
+  geom_line(
+    data = train,
+    aes(x = week_start, y = total_lbs),
+    color = "black",
+    linewidth = 0.8
+  ) +
+  
+  # Forecast
+  geom_line(
+    data = forecast_df,
+    aes(x = week_start, y = forecast),
+    color = "darkorange",
+    linewidth = 1,
+    linetype = "dashed"
+  ) +
+  
+  # Forecast start
+  geom_vline(
+    xintercept = as.numeric(last_week),
+    linetype = "dotted"
+  ) +
+  
+  labs(
+    title = "ARIMA(1,0,1) Forecast: Next 14 Weeks",
+    subtitle = "Model trained on weekly pickups beginning in 2022",
+    x = NULL,
+    y = "Weekly pounds rescued",
+    caption = "Black = actual | Orange dashed = forecast | Blue = 80% interval | Gray = 95% interval"
+  ) +
+  
+  scale_y_continuous(
+    labels = scales::comma
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+```
+
+```{r}
+historical_data <- weekly_pickups |>
+  arrange(week_start) |>
+  filter(week_start >= as.Date("2025-01-01"))
+```
+
+```{r}
+# Get the last date of actual historical data
+last_actual_week <- max(historical_data$week_start)
+
+# Reassign forecast dates to the 14 weeks following actual data
+forecast_df$week_start <- seq(
+  from = last_actual_week + 7,
+  by = "7 days",
+  length.out = 14
+)
+
+# Update forecast boundary
+last_week <- last_actual_week
+```
+
+```{r}
+ggplot() +
+  
+  # 95% prediction interval
+  geom_ribbon(
+    data = forecast_df,
+    aes(x = week_start, ymin = lower_95, ymax = upper_95),
+    fill = "gray70",
+    alpha = 0.5
+  ) +
+  
+  # 80% prediction interval
+  geom_ribbon(
+    data = forecast_df,
+    aes(x = week_start, ymin = lower_80, ymax = upper_80),
+    fill = "steelblue",
+    alpha = 0.5
+  ) +
+  
+  # Historical actual data (2025 onward)
+  geom_line(
+    data = historical_data,
+    aes(x = week_start, y = total_lbs),
+    color = "black",
+    linewidth = 0.8
+  ) +
+  
+  # Forecast
+  geom_line(
+    data = forecast_df,
+    aes(x = week_start, y = forecast),
+    color = "darkorange",
+    linewidth = 1,
+    linetype = "dashed"
+  ) +
+  
+  # Forecast boundary
+  geom_vline(
+    xintercept = as.numeric(last_week),
+    linetype = "dotted"
+  ) +
+  
+  labs(
+    title = "ARIMA(1,0,1) Forecast: Next 14 Weeks",
+    subtitle = "Historical weekly pickups from 2025 onward with 14-week forecast",
+    x = NULL,
+    y = "Weekly pounds rescued",
+    caption = "Black = actual | Orange dashed = forecast | Blue = 80% interval | Gray = 95% interval"
+  ) +
+  
+  scale_y_continuous(
+    labels = scales::comma
+  ) +
+  
+  scale_x_date(
+    date_breaks = "3 months",
+    date_labels = "%b %Y"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(
+      size = 18,
+      face = "bold"
+    ),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    panel.grid.minor = element_blank()
+  )
+```
+
+Claude:\
+Can you compare my ARIMA model to just the overall mean as well as any other models you may recommend to run against my ARIMA
+
+Can you then calculate the MAPE, RMSE, and MAE and compare with each model\
+
+```{r}
+# Sort data chronologically and keep data beginning in 2022
+weekly_pickups <- weekly_pickups |>
+  arrange(week_start) |>
+  filter(week_start >= as.Date("2022-01-01"))
+
+# Train/test split
+split <- as.Date("2024-12-02")
+
+train <- weekly_pickups |>
+  filter(week_start < split)
+
+test <- weekly_pickups |>
+  filter(week_start >= split)
+
+h_test <- nrow(test)
+
+# Log-transform training data
+train_ts <- ts(
+  log1p(train$total_lbs),
+  frequency = 52
+)
+
+# Fit standalone ARIMA(1,0,1)
+model_101 <- Arima(
+  train_ts,
+  order = c(1, 0, 1),
+  include.mean = TRUE
+)
+
+# Fit and forecast models
+fits <- list(
+  `Mean benchmark` = meanf(train_ts, h = h_test),
+  
+  `Seasonal naive` = snaive(train_ts, h = h_test),
+  
+  ETS = forecast(
+    ets(train_ts),
+    h = h_test
+  ),
+  
+  `ARIMA(1,0,1)` = forecast(
+    model_101,
+    h = h_test
+  ),
+  
+  AUTO_ARIMA = forecast(
+    auto.arima(
+      train_ts,
+      seasonal = TRUE,
+      stepwise = FALSE,
+      approximation = FALSE
+    ),
+    h = h_test
+  ),
+  
+  `ARIMA+Fourier` = forecast(
+    auto.arima(
+      train_ts,
+      xreg = fourier(train_ts, K = 3),
+      seasonal = FALSE
+    ),
+    xreg = fourier(train_ts, K = 3, h = h_test)
+  )
+)
+
+# Actual pounds
+actual <- test$total_lbs
+
+# Calculate accuracy scores in actual pounds
+scores <- map_dfr(names(fits), \(m) {
+  
+  pred <- pmax(
+    expm1(as.numeric(fits[[m]]$mean)),
+    0
+  )
+  
+  # Exclude zero actuals from MAPE
+  nonzero <- actual != 0
+  
+  tibble(
+    model = m,
+    
+    MAPE = mean(
+      abs((actual[nonzero] - pred[nonzero]) /
+            actual[nonzero]) * 100,
+      na.rm = TRUE
+    ),
+    
+    RMSE = sqrt(
+      mean((actual - pred)^2, na.rm = TRUE)
+    ),
+    
+    MAE = mean(
+      abs(actual - pred),
+      na.rm = TRUE
+    )
+  )
+}) |>
+  arrange(MAPE)
+
+scores
+```
+
+```{r}
+
+# Sort data chronologically and keep data beginning in 2022
+weekly_pickups <- weekly_pickups |>
+  arrange(week_start) |>
+  filter(week_start >= as.Date("2022-01-01"))
+
+# Train/test split
+split <- as.Date("2024-12-02")
+
+train <- weekly_pickups |>
+  filter(week_start < split)
+
+test <- weekly_pickups |>
+  filter(week_start >= split)
+
+h_test <- nrow(test)
+
+# Log-transform training data
+tr_ts <- ts(
+  log1p(train$total_lbs),
+  frequency = 52
+)
+
+# Fit and forecast models
+fits <- list(
+  `Mean benchmark` = meanf(tr_ts, h = h_test),
+  
+  `Seasonal naive` = snaive(tr_ts, h = h_test),
+  
+  ETS = forecast(ets(tr_ts), h = h_test),
+  
+  `ARIMA(1,0,1)` = forecast(
+    Arima(tr_ts, order = c(1, 0, 1)),
+    h = h_test
+  ),
+  
+  AUTO_ARIMA = forecast(
+    auto.arima(
+      tr_ts,
+      seasonal = TRUE,
+      stepwise = FALSE,
+      approximation = FALSE
+    ),
+    h = h_test
+  ),
+  
+  `ARIMA+Fourier` = forecast(
+    auto.arima(
+      tr_ts,
+      xreg = fourier(tr_ts, K = 3),
+      seasonal = FALSE
+    ),
+    xreg = fourier(tr_ts, K = 3, h = h_test)
+  )
+)
+
+# Actual pounds
+actual <- test$total_lbs
+
+# Calculate accuracy scores in actual pounds
+scores <- map_dfr(names(fits), \(m) {
+  
+  pred <- pmax(
+    expm1(as.numeric(fits[[m]]$mean)),
+    0
+  )
+  
+  # Exclude zero actuals from MAPE
+  nonzero <- actual != 0
+  
+  tibble(
+    model = m,
+    MAPE = mean(
+      abs((actual[nonzero] - pred[nonzero]) /
+            actual[nonzero]) * 100,
+      na.rm = TRUE
+    ),
+    RMSE = sqrt(mean((actual - pred)^2, na.rm = TRUE)),
+    MAE = mean(abs(actual - pred), na.rm = TRUE)
+  )
+}) |>
+  arrange(MAPE)
+
+scores
+```
